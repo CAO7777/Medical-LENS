@@ -1,0 +1,226 @@
+﻿// KDE.compute
+
+#pragma kernel Pilot
+#pragma kernel aveDen
+#pragma kernel SL_Modified
+#pragma kernel FinalDensity
+
+#define parthreadNum 1024
+#define gridthreadNum 8
+
+// --- 核心修改：定义结构体以匹配 C# 的 24 字节 ---
+struct Particle {
+    float3 pos;
+    float3 normal; // 占位，虽然KDE计算不用，但必须对齐
+};
+
+// 基础参数
+float4 gridStep;
+float4 gridNum;
+float4 SL;
+float4 parMinPos;
+
+int z_offset;
+int y_offset; 
+
+// Buffers
+RWStructuredBuffer<float3> SL_ModifiedRW;
+
+// --- 核心修改：使用结构体 Buffer ---
+StructuredBuffer<Particle> partiPos; 
+
+StructuredBuffer<float3> gridPos;
+RWStructuredBuffer<float> Gradient; 
+RWStructuredBuffer<float> parGradient;
+RWStructuredBuffer<float> totalDen; 
+
+// 辅助函数声明
+float InterpolateVector(float3 pos);
+int NodePosToIndex(int z, int y, int x);
+
+// ==========================================
+// 1. Pilot Kernel
+// ==========================================
+[numthreads(gridthreadNum, gridthreadNum, gridthreadNum)]
+void Pilot(uint3 id : SV_DispatchThreadID)
+{
+    uint realZ = id.z + z_offset;
+    uint realY = id.y + y_offset;
+
+    if (id.x >= (uint)gridNum.x || realY >= (uint)gridNum.y || realZ >= (uint)gridNum.z) return;
+
+    int idx = id.x + realY * gridNum.x + realZ * gridNum.x * gridNum.y;
+
+    float sum = 0;
+    uint parCount = 0;
+    uint parStep = 0;
+    partiPos.GetDimensions(parCount, parStep);
+
+    float3 currentGridPos = gridPos[idx];
+
+    for (uint i = 0; i < parCount; i++)
+    {
+        // --- 核心修改：从结构体中取 .pos ---
+        float3 p = partiPos[i].pos; 
+
+        float3 rk = float3(
+            (p.x - currentGridPos.x) / SL.x, 
+            (p.y - currentGridPos.y) / SL.y, 
+            (p.z - currentGridPos.z) / SL.z
+        );
+        rk = abs(rk);
+        
+        float dis = 1 - dot(rk, rk);
+        if (dis > 0)
+        {
+            sum += dis;
+        }
+    }
+
+    Gradient[idx] = 0.5968310365946 / (SL.x * SL.y * SL.z) * sum;
+}
+
+// ==========================================
+// 2. Average Density
+// ==========================================
+[numthreads(1, 1, 1)]
+void aveDen(uint3 id : SV_DispatchThreadID)
+{
+    uint parCount = 0;
+    uint parStep = 0;
+    partiPos.GetDimensions(parCount, parStep);
+    
+    float total = 0;
+    for (uint i = 0; i < parCount; i++)
+    {
+        // --- 核心修改：取 .pos ---
+        total += InterpolateVector(partiPos[i].pos);
+    }
+    totalDen[0] = total;
+}
+
+// ==========================================
+// 3. SL_Modified
+// ==========================================
+[numthreads(parthreadNum, 1, 1)]
+void SL_Modified(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x; 
+    uint parCount = 0;
+    uint parStep = 0;
+    partiPos.GetDimensions(parCount, parStep);
+
+    if (idx >= parCount) return;
+
+    // --- 核心修改：取 .pos ---
+    float interp = InterpolateVector(partiPos[idx].pos);
+    parGradient[idx] = interp; 
+
+    if (interp < 0.000001) interp = 0.000001;
+
+    double aveDensity = (double)totalDen[0] / (double)parCount;
+    double factor = pow(aveDensity / interp, 1.0 / 3.0);
+
+    float3 newSL;
+    newSL.x = min((float)(SL.x * factor), 5 * gridStep.x);
+    newSL.y = min((float)(SL.y * factor), 5 * gridStep.y);
+    newSL.z = min((float)(SL.z * factor), 5 * gridStep.z);
+
+    SL_ModifiedRW[idx] = newSL;
+}
+
+// ==========================================
+// 4. Final Density
+// ==========================================
+[numthreads(gridthreadNum, gridthreadNum, gridthreadNum)]
+void FinalDensity(uint3 id : SV_DispatchThreadID)
+{
+    uint realZ = id.z + z_offset;
+    uint realY = id.y + y_offset; 
+
+    if (id.x >= (uint)gridNum.x || id.y >= (uint)gridNum.y || realZ >= (uint)gridNum.z) return;
+
+    int idx = id.x + id.y * gridNum.x + realZ * gridNum.x * gridNum.y;
+
+    float sum = 0;
+    uint parCount = 0;
+    uint parStep = 0;
+    partiPos.GetDimensions(parCount, parStep);
+
+    float3 currentGridPos = gridPos[idx];
+
+    for (uint i = 0; i < parCount; i++)
+    {
+        float SLx = SL_ModifiedRW[i].x;
+        float SLy = SL_ModifiedRW[i].y;
+        float SLz = SL_ModifiedRW[i].z;
+
+        if(SLx <= 0) SLx = gridStep.x;
+        if(SLy <= 0) SLy = gridStep.y;
+        if(SLz <= 0) SLz = gridStep.z;
+
+        // --- 核心修改：取 .pos ---
+        float3 p = partiPos[i].pos;
+
+        float3 rk = float3(
+            (p.x - currentGridPos.x) / SLx, 
+            (p.y - currentGridPos.y) / SLy, 
+            (p.z - currentGridPos.z) / SLz
+        );
+        rk = abs(rk);
+
+        float dis = 1 - dot(rk, rk);
+        if (dis > 0)
+        {
+            sum += dis / (SLx * SLy * SLz);
+        }
+    }
+
+    Gradient[idx] = 0.5968310365946 * sum;
+}
+
+// ==========================================
+// 辅助函数
+// ==========================================
+int NodePosToIndex(int z, int y, int x)
+{
+    return (z) * gridNum.x * gridNum.y + (y) * gridNum.x + x;
+}
+
+float InterpolateVector(float3 pos)
+{
+    float x_scaled = (pos.x - parMinPos.x) / gridStep.x;
+    int xbin = (int) x_scaled;
+    float xratio = x_scaled - xbin;
+
+    float y_scaled = (pos.y - parMinPos.y) / gridStep.y;
+    int ybin = (int) y_scaled;
+    float yratio = y_scaled - ybin;
+
+    float z_scaled = (pos.z - parMinPos.z) / gridStep.z;
+    int zbin = (int) z_scaled;
+    float zratio = z_scaled - zbin;
+
+    if (zbin >= gridNum.z - 1 || ybin >= gridNum.y - 1 || xbin >= gridNum.x - 1 || zbin < 0 || xbin < 0 || ybin < 0)
+        return 0;
+
+    float c000 = Gradient[NodePosToIndex(zbin, ybin, xbin)];
+    float c100 = Gradient[NodePosToIndex(zbin, ybin, xbin + 1)];
+    float c010 = Gradient[NodePosToIndex(zbin, ybin + 1, xbin)];
+    float c110 = Gradient[NodePosToIndex(zbin, ybin + 1, xbin + 1)];
+    
+    float c001 = Gradient[NodePosToIndex(zbin + 1, ybin, xbin)];
+    float c101 = Gradient[NodePosToIndex(zbin + 1, ybin, xbin + 1)];
+    float c011 = Gradient[NodePosToIndex(zbin + 1, ybin + 1, xbin)];
+    float c111 = Gradient[NodePosToIndex(zbin + 1, ybin + 1, xbin + 1)];
+
+    float c00 = c000 * (1 - xratio) + c100 * xratio;
+    float c10 = c010 * (1 - xratio) + c110 * xratio;
+    float c01 = c001 * (1 - xratio) + c101 * xratio;
+    float c11 = c011 * (1 - xratio) + c111 * xratio;
+
+    float c0 = c00 * (1 - yratio) + c10 * yratio;
+    float c1 = c01 * (1 - yratio) + c11 * yratio;
+
+    return c0 * (1 - zratio) + c1 * zratio;
+}
